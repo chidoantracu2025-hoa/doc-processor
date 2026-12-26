@@ -1308,7 +1308,7 @@
           deviceCalibrations: parsed.deviceCalibrations && typeof parsed.deviceCalibrations === 'object' ? parsed.deviceCalibrations : {},
           docRules: Array.isArray(parsed.docRules) ? parsed.docRules : [],
           colorThresholds: parsed.colorThresholds && typeof parsed.colorThresholds === 'object' ? parsed.colorThresholds : {},
-          visualCases: Array.isArray(parsed.visualCases) ? parsed.visualCases : [],
+          visualCases: Array.isArray(parsed.visualCases) ? parsed.visualCases.map(item => ({ ...item, fails: Math.max(0, Number(item?.fails) || 0) })) : [],
           ocrZoneTemplates: Array.isArray(parsed.ocrZoneTemplates) ? parsed.ocrZoneTemplates : []
         };
       } catch (_) { return fallback; }
@@ -1392,6 +1392,37 @@
       return String(method || '').replace(/\+consensus$/i, '') || 'auto';
     }
     function round3(v) { return Math.round((Number(v) || 0) * 1000) / 1000; }
+    function getVisualCaseConfidence(vc) {
+      const hits = Math.max(0, Number(vc?.hits) || 0);
+      const fails = Math.max(0, Number(vc?.fails) || 0);
+      return (hits + 1) / (hits + fails + 2);
+    }
+    function computeRetentionScore(item) {
+      const hits = Math.max(0, Number(item?.hits) || 0);
+      const fails = Math.max(0, Number(item?.fails) || 0);
+      const updatedAt = Number(item?.updatedAt) || Date.parse(item?.updatedAt) || 0;
+      const confidence = (hits + 1) / (hits + fails + 2);
+      const recencyHours = Math.max(0, (Date.now() - updatedAt) / 3600000);
+      const recencyBonus = 1 / (1 + recencyHours / 168);
+      return (Math.log1p(hits) * 2 + recencyBonus) * confidence;
+    }
+    function pruneMemoryItems(items, limit) {
+      if (!Array.isArray(items) || items.length <= limit) return items || [];
+      return [...items].sort((a, b) => computeRetentionScore(b) - computeRetentionScore(a) ||
+        ((Number(b?.updatedAt) || Date.parse(b?.updatedAt) || 0) - (Number(a?.updatedAt) || Date.parse(a?.updatedAt) || 0))).slice(0, limit);
+    }
+    function recordVisualCaseFail(caseId) {
+      const item = (memoryStore.visualCases || []).find(vc => vc.id === caseId);
+      if (!item) return;
+      item.fails = Math.max(0, Number(item.fails) || 0) + 1;
+      item.updatedAt = new Date().toISOString();
+      saveMemory();
+    }
+    function getQuadMeanDeviation(a, b) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== 4 || b.length !== 4) return Infinity;
+      const aa = orderQuadCorners(a), bb = orderQuadCorners(b);
+      return aa.reduce((sum, p, i) => sum + Math.hypot(p.x - bb[i].x, p.y - bb[i].y), 0) / 4;
+    }
     function extractVisualFingerprint(source) {
       if (!source) return null;
       const srcW = source.naturalWidth || source.videoWidth || source.width || 1;
@@ -1464,6 +1495,47 @@
         edgeDensity: round3(Math.min(1, edgeSum / ((sz - 2) * (sz - 2) * 0.6)))
       };
     }
+    function extractOcrLayoutFingerprint(source) {
+      if (!source) return null;
+      const sz = 32;
+      const canvas = document.createElement('canvas');
+      canvas.width = sz; canvas.height = sz;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(source, 0, 0, sz, sz);
+      const pixels = ctx.getImageData(0, 0, sz, sz).data;
+      const luma = new Float32Array(sz * sz);
+      for (let i = 0; i < luma.length; i++) {
+        const p = i * 4;
+        luma[i] = (0.299 * pixels[p] + 0.587 * pixels[p + 1] + 0.114 * pixels[p + 2]) / 255;
+      }
+      const lumaGrid8x8 = new Array(64).fill(0);
+      for (let gy = 0; gy < 8; gy++) for (let gx = 0; gx < 8; gx++) {
+        let sum = 0;
+        for (let y = gy * 4; y < gy * 4 + 4; y++) for (let x = gx * 4; x < gx * 4 + 4; x++) sum += luma[y * sz + x];
+        lumaGrid8x8[gy * 8 + gx] = round3(sum / 16);
+      }
+      const edgeGrid4x4 = new Array(16).fill(0);
+      const counts = new Array(16).fill(0);
+      for (let y = 1; y < sz - 1; y++) for (let x = 1; x < sz - 1; x++) {
+        const gx = (luma[y * sz + x + 1] - luma[y * sz + x - 1]) * 0.5;
+        const gy = (luma[(y + 1) * sz + x] - luma[(y - 1) * sz + x]) * 0.5;
+        const idx = Math.min(3, Math.floor(y / 8)) * 4 + Math.min(3, Math.floor(x / 8));
+        edgeGrid4x4[idx] += Math.min(1, Math.hypot(gx, gy) * 2);
+        counts[idx]++;
+      }
+      return { lumaGrid8x8, edgeGrid4x4: edgeGrid4x4.map((v, i) => round3(v / Math.max(1, counts[i]))) };
+    }
+    function computeOcrLayoutSimilarity(fpA, fpB) {
+      const a = fpA?.lumaGrid8x8, b = fpB?.lumaGrid8x8;
+      if (!Array.isArray(a) || a.length !== 64 || !Array.isArray(b) || b.length !== 64) return null;
+      const lumaSim = Math.max(0, 1 - a.reduce((sum, v, i) => sum + Math.abs(v - b[i]), 0) / 64 * 2.2);
+      const ea = fpA.edgeGrid4x4, eb = fpB.edgeGrid4x4;
+      if (Array.isArray(ea) && ea.length === 16 && Array.isArray(eb) && eb.length === 16) {
+        const edgeSim = Math.max(0, 1 - ea.reduce((sum, v, i) => sum + Math.abs(v - eb[i]), 0) / 16 * 2.5);
+        return lumaSim * 0.72 + edgeSim * 0.28;
+      }
+      return lumaSim;
+    }
     function hueDistance(h1Norm, h2Norm) {
       const d = Math.abs((h1Norm || 0) - (h2Norm || 0));
       return Math.min(d, 1 - d) * 2;
@@ -1524,8 +1596,9 @@
         if (face && item.face && item.face !== face) continue;
         let sim = computeVisualSimilarity(fingerprint, item.fingerprint);
         if (docTypeHint && item.docType && item.docType !== 'DOC' && item.docType === docTypeHint) sim += 0.03;
-        const rankScore = sim + Math.min(0.03, (item.hits || 1) * 0.004);
-        if (sim >= 0.72 && rankScore > bestScore) {
+        const weightedSim = sim * getVisualCaseConfidence(item);
+        const rankScore = weightedSim + Math.min(0.03, (item.hits || 1) * 0.004);
+        if (weightedSim >= 0.72 && rankScore > bestScore) {
           bestScore = rankScore;
           best = { ...item, similarity: Math.min(0.99, sim) };
         }
@@ -1678,8 +1751,14 @@
         }
       }
 
+      const suggestedId = page?.lastSuggestedVisualCaseId || '';
+      const suggestedQuad = page?.lastSuggestedQuad || null;
+      const suggestionDeviation = suggestedId ? getQuadMeanDeviation(shape.ordered, suggestedQuad) : 0;
+      const badSuggestedMatch = Boolean(suggestedId && suggestionDeviation > 0.04);
+      if (badSuggestedMatch) recordVisualCaseFail(suggestedId);
+
       if (targetCase) {
-        const w = 0.3;
+        const w = badSuggestedMatch && targetCase.id === suggestedId ? 0 : 0.3;
         targetCase.fingerprint = {
           aspectRatio: round3(targetCase.fingerprint.aspectRatio * (1 - w) + fp.aspectRatio * w),
           lumaGrid: blendNumberArray(targetCase.fingerprint.lumaGrid, fp.lumaGrid, w),
@@ -1727,7 +1806,8 @@
             y: round3(p.y * (1 - w) + shape.ordered[i].y * w)
           }));
         }
-        targetCase.hits = (targetCase.hits || 1) + 1;
+        if (!badSuggestedMatch || targetCase.id !== suggestedId) targetCase.hits = (targetCase.hits || 1) + 1;
+        targetCase.fails = Math.max(0, Number(targetCase.fails) || 0);
         targetCase.sampleName = page?.filename || targetCase.sampleName || '';
         targetCase.updatedAt = nowIso;
       } else {
@@ -1748,12 +1828,11 @@
           colorProfile,
           directQuad: rotation === 0 ? shape.ordered.map(p => ({ x: round3(p.x), y: round3(p.y) })) : null,
           hits: 1,
+          fails: 0,
           updatedAt: nowIso
         });
-        if (memoryStore.visualCases.length > 60) {
-          memoryStore.visualCases = memoryStore.visualCases.slice(-60);
-        }
       }
+      memoryStore.visualCases = pruneMemoryItems(memoryStore.visualCases, 60);
       saveMemory();
     }
     function isGcnMode() { return localStorage.getItem('aiDocAgent:v120:gcnMode') !== '0'; }
@@ -1917,11 +1996,13 @@
       if (!templates.length) return null;
       const fp = extractVisualFingerprint(sourceElement);
       if (!fp) return null;
+      const layoutFp = extractOcrLayoutFingerprint(sourceElement);
       let best = null;
       let bestScore = 0;
       for (const tpl of templates) {
         if (!tpl || !tpl.fingerprint || !Array.isArray(tpl.zones) || !tpl.zones.length) continue;
-        let sim = computeVisualSimilarity(fp, tpl.fingerprint);
+        const layoutSim = computeOcrLayoutSimilarity(layoutFp, tpl.layoutFp);
+        let sim = layoutSim === null ? computeVisualSimilarity(fp, tpl.fingerprint) : layoutSim;
         if (docTypeHint && tpl.docType && tpl.docType === docTypeHint) sim += 0.04;
         if (tpl.pageOrder > 0 && pageOrder > 0) {
           sim += tpl.pageOrder === pageOrder ? 0.06 : -0.09;
@@ -1936,6 +2017,7 @@
     }
     function upsertOcrZoneTemplate({ sourceElement, page, pageOrder, name, applyAnyPage, zones, namePattern }) {
       const fp = extractVisualFingerprint(sourceElement);
+      const layoutFp = extractOcrLayoutFingerprint(sourceElement);
       if (!fp || !Array.isArray(zones) || !zones.length) return null;
       const docType = page?.docType || 'DOC';
       const normalizedOrder = applyAnyPage ? 0 : Math.max(1, Number(pageOrder) || 1);
@@ -1961,6 +2043,7 @@
       if (existing) {
         existing.name = String(name || existing.name || '').trim() || `${docType} • ${cleanZones.map(z => z.label).join(' + ')}`;
         existing.fingerprint = fp;
+        existing.layoutFp = layoutFp;
         existing.zones = cleanZones;
         existing.namePattern = String(namePattern || '{setKey}_{1}.pdf').trim() || '{setKey}_{1}.pdf';
         existing.hits = (existing.hits || 1) + 1;
@@ -1971,6 +2054,7 @@
           id: 'oz_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6),
           name: String(name || '').trim() || `${docType} • ${cleanZones.map(z => z.label).join(' + ')}`,
           fingerprint: fp,
+          layoutFp,
           docType,
           pageOrder: normalizedOrder,
           zones: cleanZones,
@@ -1979,10 +2063,8 @@
           updatedAt: nowIso
         };
         memoryStore.ocrZoneTemplates.push(saved);
-        if (memoryStore.ocrZoneTemplates.length > 40) {
-          memoryStore.ocrZoneTemplates = memoryStore.ocrZoneTemplates.slice(-40);
-        }
       }
+      memoryStore.ocrZoneTemplates = pruneMemoryItems(memoryStore.ocrZoneTemplates, 40);
       saveMemory();
       return saved;
     }
@@ -2070,6 +2152,7 @@
     }
     function applyLearnedVisualGuidance(quad, method, filename, visualCase, srcCanvas = null) {
       if (localStorage.getItem('aiDocAgent:v110:applyLearned') === '0') return quad;
+      if (visualCase && getVisualCaseConfidence(visualCase) < 0.35) return applyCalibration(quad, filename);
       let out = quad;
       if (visualCase && visualCase.rotation === 0 && (visualCase.hits || 1) >= 2) {
         const baseMethod = normalizeMethodName(method);
@@ -2299,11 +2382,18 @@
               const parsed=JSON.parse(row[7]);
               if(!parsed||!parsed.fingerprint) return;
               const idx=memoryStore.visualCases.findIndex(v=>v.id===row[0]);
-              if(idx<0) memoryStore.visualCases.push(parsed);
-              else if(String(parsed.updatedAt||row[6]||'')>String(memoryStore.visualCases[idx].updatedAt||'')) memoryStore.visualCases[idx]=parsed;
+              if(idx<0) memoryStore.visualCases.push({ ...parsed, fails: Math.max(0, Number(parsed.fails) || 0) });
+              else {
+                const local = memoryStore.visualCases[idx];
+                const newest = String(parsed.updatedAt||row[6]||'') > String(local.updatedAt||'') ? parsed : local;
+                memoryStore.visualCases[idx] = { ...newest,
+                  hits: Math.max(0, Number(local.hits) || 0, Number(parsed.hits) || 0),
+                  fails: Math.max(0, Number(local.fails) || 0, Number(parsed.fails) || 0)
+                };
+              }
             } catch(_){}
           });
-          if(memoryStore.visualCases.length>60) memoryStore.visualCases=memoryStore.visualCases.slice(-60);
+          memoryStore.visualCases=pruneMemoryItems(memoryStore.visualCases.map(vc=>({...vc,fails:Math.max(0,Number(vc.fails)||0)})),60);
           if(!Array.isArray(memoryStore.ocrZoneTemplates)) memoryStore.ocrZoneTemplates=[];
           remoteOcrZones.forEach(row=>{
             if(!row[0]||!row[7]||delOcrZoneSet.has(row[0])) return;
@@ -2315,7 +2405,7 @@
               else if(String(parsed.updatedAt||row[6]||'')>String(memoryStore.ocrZoneTemplates[idx].updatedAt||'')) memoryStore.ocrZoneTemplates[idx]=parsed;
             } catch(_){}
           });
-          if(memoryStore.ocrZoneTemplates.length>40) memoryStore.ocrZoneTemplates=memoryStore.ocrZoneTemplates.slice(-40);
+          memoryStore.ocrZoneTemplates=pruneMemoryItems(memoryStore.ocrZoneTemplates,40);
 
           const batchUpdateData = [];
           const rulesToAppend = [];
@@ -2337,7 +2427,9 @@
             const idx=remoteVisuals.findIndex(row=>row[0]===vc.id);
             const remoteTs = idx>=0 ? String(remoteVisuals[idx][6]||'') : '';
             const localTs = String(vc.updatedAt||'');
-            if(idx>=0 && remoteTs >= localTs) continue;
+            let remoteFails = 0;
+            if(idx>=0) { try { remoteFails = Number(JSON.parse(remoteVisuals[idx][7]||'{}').fails) || 0; } catch(_) {} }
+            if(idx>=0 && remoteTs >= localTs && Number(remoteVisuals[idx][5]||0) >= Number(vc.hits||0) && remoteFails >= Number(vc.fails||0)) continue;
             const values=[[vc.id,vc.docType||'DOC',vc.quadAspect||0,vc.quadArea||0,vc.bestMethod||'',vc.hits||1,localTs,JSON.stringify({...vc,sampleName:''}),'']];
             if(idx>=0 && !delVisualSet.has(vc.id)) {
               const shift = deletedVisualRowIdxs.filter(d => d < idx).length;
@@ -3695,7 +3787,7 @@
         const learnedMaskCand = detectDocumentQuadLearnedMask(srcCanvas, vc);
         if (learnedMaskCand) candidates.push(learnedMaskCand);
       }
-      if (vc && (vc.hits || 1) >= 2 && Array.isArray(vc.directQuad) && vc.directQuad.length === 4) {
+      if (vc && getVisualCaseConfidence(vc) >= 0.35 && (vc.hits || 1) >= 2 && Array.isArray(vc.directQuad) && vc.directQuad.length === 4) {
         const snappedMem = refineQuadWithEdgeSnap(srcCanvas, vc.directQuad, 0.05);
         candidates.push({
           quad: orderQuadCorners(snappedMem.map(p => ({ x: p.x * srcCanvas.width, y: p.y * srcCanvas.height }))),
@@ -3816,7 +3908,7 @@
       if(options.preferSpread&&aspect>1.55&&aspect<2.6&&area>0.22)score+=0.08;
       if(!options.preferSpread&&aspect>1.78)score-=0.08;
       if(vc){
-        const sim=vc.similarity||0.75;
+        const sim=(vc.similarity||0.75)*getVisualCaseConfidence(vc);
         const vAspectDiff=Math.abs(Math.log(Math.max(0.2,aspect)/Math.max(0.2,vc.quadAspect||aspect)));
         const vAreaDiff=Math.abs(area-(vc.quadArea||area));
         if(candMethod==='visual_memory'){
@@ -4969,6 +5061,8 @@
         page.lastQuadCandidates = det.candidates || [];
       }
       if (!page.detectedQuad) appState.quadPoints = applyLearnedVisualGuidance(appState.quadPoints, detMethodForModal, page.filename, modalMatchedVisual, rotatedSourceCanvas);
+      page.lastSuggestedVisualCaseId = !page.detectedQuad ? (modalMatchedVisual?.id || '') : '';
+      page.lastSuggestedQuad = !page.detectedQuad && modalMatchedVisual ? appState.quadPoints.map(pt => ({ x: pt.x, y: pt.y })) : null;
       originalCropQuad.set(pageId, appState.quadPoints.map(pt => ({x:pt.x,y:pt.y})));
 
       const activeMatchedId = page.matchedVisualId || (modalMatchedVisual ? modalMatchedVisual.id : '');
@@ -5125,6 +5219,10 @@
         activePage.matchedVisualName = matchedVisual?.sampleName || '';
       }
       appState.quadPoints = applyLearnedVisualGuidance(det.quad, det.method, activePage?.filename || '', matchedVisual, rotatedSourceCanvas);
+      if (activePage) {
+        activePage.lastSuggestedVisualCaseId = matchedVisual?.id || '';
+        activePage.lastSuggestedQuad = matchedVisual ? appState.quadPoints.map(pt => ({ x: pt.x, y: pt.y })) : null;
+      }
       drawInteractiveQuadEditor();
       showToast(matchedVisual ? `AI đã bắt lại 4 góc (khớp mẫu ${matchedVisual.id} • ${Math.round(matchedVisual.similarity * 100)}%)!` : 'AI đã tự động bắt lại 4 góc tài liệu!');
     });
