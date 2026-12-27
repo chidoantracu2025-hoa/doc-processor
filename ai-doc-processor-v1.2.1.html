@@ -1264,6 +1264,7 @@
       isProcessing: false,
       ocrWorker: null,
       ocrWorkerPromise: null,
+      osdUnavailable: false,
       editingPageId: null,
       editRotation: 0,
       quadPoints: [], // [{x, y}, {x, y}, {x, y}, {x, y}] theo tọa độ normalized [0..1]
@@ -3896,21 +3897,52 @@
     function rotateCanvasQuarter(source, rotation) {
       const swap=rotation===90||rotation===270,c=document.createElement('canvas');c.width=swap?source.height:source.width;c.height=swap?source.width:source.height;const x=c.getContext('2d');x.translate(c.width/2,c.height/2);x.rotate(rotation*Math.PI/180);x.drawImage(source,-source.width/2,-source.height/2);return c;
     }
-    function predictAutoRotation(srcCanvas, visualCase, setContext) {
+    function detectTextAxisByProjection(srcCanvas) {
+      const projectionVariance = source => {
+        const scale=Math.min(1,360/Math.max(source.width,source.height)),w=Math.max(1,Math.round(source.width*scale)),h=Math.max(1,Math.round(source.height*scale));
+        const c=document.createElement('canvas');c.width=w;c.height=h;const ctx=c.getContext('2d',{willReadFrequently:true});ctx.drawImage(source,0,0,w,h);const d=ctx.getImageData(0,0,w,h).data,gray=new Float32Array(w*h);let mean=0;
+        for(let i=0;i<gray.length;i++){const p=i*4;gray[i]=.299*d[p]+.587*d[p+1]+.114*d[p+2];mean+=gray[i];}mean/=Math.max(1,gray.length);const threshold=mean-18,rowSum=new Float32Array(h);
+        for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(gray[y*w+x]<threshold)rowSum[y]++;
+        const avg=rowSum.reduce((a,b)=>a+b,0)/Math.max(1,h);return rowSum.reduce((s,v)=>s+(v-avg)*(v-avg),0)/Math.max(1,h);
+      };
+      const rotated=rotateCanvasQuarter(srcCanvas,90),var0=projectionVariance(srcCanvas),var90=projectionVariance(rotated);
+      if(var90>var0*1.35)return{axis:'vertical',var0,var90,ratio:var90/Math.max(1e-8,var0)};
+      if(var0>var90*1.35)return{axis:'horizontal',var0,var90,ratio:var0/Math.max(1e-8,var90)};
+      return{axis:'uncertain',var0,var90,ratio:Math.max(var0,var90)/Math.max(1e-8,Math.min(var0,var90))};
+    }
+    async function detectOcrOrientation(srcCanvas) {
+      if(!window.Tesseract||appState.osdUnavailable||typeof window.Tesseract.detect!=='function')return null;
+      try {
+        const scale=Math.min(1,960/Math.max(srcCanvas.width,srcCanvas.height)),small=document.createElement('canvas');small.width=Math.max(1,Math.round(srcCanvas.width*scale));small.height=Math.max(1,Math.round(srcCanvas.height*scale));small.getContext('2d').drawImage(srcCanvas,0,0,small.width,small.height);
+        const result=await window.Tesseract.detect(small,{workerPath:new URL('vendor/tesseract/worker.min.js',location.href).href,corePath:new URL('vendor/tesseract-core',location.href).href,langPath:new URL('vendor/lang',location.href).href,workerBlobURL:false});
+        const data=result?.data||result||{},confidence=Number(data.orientation_confidence??data.orientationConfidence)||0,degrees=snapRotation90(data.orientation_degrees??data.orientationDegrees);
+        return confidence>=3?{rotation:degrees,confidence:Math.min(.99,.72+(confidence-3)*.05),reason:'tesseract OSD',osdConfidence:confidence}:null;
+      } catch(error){appState.osdUnavailable=true;console.info('Tesseract OSD model is unavailable locally; using projection and orientation fingerprint.');return null;}
+    }
+    async function predictAutoRotation(srcCanvas, visualCase, setContext) {
+      const projection=detectTextAxisByProjection(srcCanvas);
+      const osd=await detectOcrOrientation(srcCanvas);
+      if(osd)return osd;
       let bestRot=0,bestSim=0,secondSim=0;
       const learned=visualCase?.orientationFp?.layoutFp;
-      if(learned?.lumaGrid8x8){const vals=[];for(const rot of [0,90,180,270]){const c=rotateCanvasQuarter(srcCanvas,rot),fp=extractOcrLayoutFingerprint(c),sim=computeOcrLayoutSimilarity(fp,learned)||0;vals.push({rot,sim});}vals.sort((a,b)=>b.sim-a.sim);bestRot=vals[0].rot;bestSim=vals[0].sim;secondSim=vals[1].sim;if(bestSim>=0.72&&bestSim-secondSim>=0.06)return{rotation:bestRot,confidence:Math.min(.95,bestSim),reason:'orientationFp'};}
+      if(learned?.lumaGrid8x8){
+        const candidates=projection.axis==='vertical'?[90,270]:projection.axis==='horizontal'?[0,180]:[0,90,180,270];
+        const vals=[];for(const rot of candidates){const c=rotateCanvasQuarter(srcCanvas,rot),fp=extractOcrLayoutFingerprint(c),sim=computeOcrLayoutSimilarity(fp,learned)||0;vals.push({rot,sim});}vals.sort((a,b)=>b.sim-a.sim);bestRot=vals[0].rot;bestSim=vals[0].sim;secondSim=vals[1]?.sim||0;
+        if(bestSim>=0.72&&bestSim-secondSim>=0.06&&projection.axis!=='uncertain')return{rotation:bestRot,confidence:Math.min(.95,bestSim),reason:'projection+orientationFp'};
+        if(projection.axis!=='uncertain'&&candidates.length===2&&bestSim>=0.72&&bestSim-secondSim<0.06)return{rotation:0,confidence:.56,reason:'ambiguous upright/inverted',ambiguous:true};
+      }
       const ratio=srcCanvas.width/Math.max(1,srcCanvas.height), learnedRatio=visualCase?.fingerprint?.aspectRatio||0;
       const calibration = setContext?.deviceCalibration;
       if (calibration?.samples >= 3 && [90,270].includes(Math.round(calibration.rotation / 90) * 90 % 360) && Math.abs(ratio - 1) > 0.18) return { rotation: Math.round(calibration.rotation / 90) * 90 % 360, confidence: 0.58, reason: 'deviceCalibration' };
       if(setContext?.dominantRotation&&Math.abs(ratio-1)>0.18&&setContext.expectedAspect&&Math.abs(Math.max(ratio,1/ratio)-setContext.expectedAspect)>0.45)return{rotation:setContext.dominantRotation,confidence:.58,reason:'setContext'};
       if(learnedRatio&&ratio<0.72&&learnedRatio>1.2)return{rotation:90,confidence:.53,reason:'aspect'};
-      if (Number.isFinite(visualCase?.orientationFp?.horizontalEdgeRatio)) {
+      if (projection.axis==='uncertain' && Number.isFinite(visualCase?.orientationFp?.horizontalEdgeRatio)) {
         const current = computeHorizontalEdgeRatio(srcCanvas), target = visualCase.orientationFp.horizontalEdgeRatio;
         const flipped = 1 - current, currentErr = Math.abs(current - target), flippedErr = Math.abs(flipped - target);
         if (flippedErr + 0.08 < currentErr) return { rotation: 90, confidence: Math.min(0.68, 0.50 + (currentErr - flippedErr)), reason: 'projection profile' };
       }
-      return{rotation:0,confidence:bestSim,reason:learned?'orientationFp low confidence':'no learned orientation'};
+      if(projection.axis!=='uncertain')return{rotation:0,confidence:.56,reason:'ambiguous upright/inverted',ambiguous:true};
+      return{rotation:0,confidence:bestSim,reason:learned?'orientationFp low confidence':'projection axis uncertain'};
     }
     function detectDocumentQuadHough(srcCanvas, options = {}) {
       if (!appState.opencvReady || !window.cv || !srcCanvas) return null;
@@ -4889,12 +4921,12 @@
           let autoRotationWarning = false;
           if (!manual && useAutoCrop && detectRes.cropped) {
             const contextForRotation = { ...(setContextMap.get(page.setKey) || {}), deviceCalibration: memoryStore.deviceCalibrations[getDeviceCode(page.filename)] || null };
-            const rotGuess = predictAutoRotation(resultCanvas, matchedVisual, contextForRotation);
+            const rotGuess = await predictAutoRotation(resultCanvas, matchedVisual, contextForRotation);
             if (rotGuess.rotation && rotGuess.confidence >= 0.72) {
               resultCanvas = rotateSource(resultCanvas, rotGuess.rotation);
               page.rotation = rotGuess.rotation;
               autoRotationNote = ` • 🔄 Tự xoay ${rotGuess.rotation}° theo mẫu đã học`;
-            } else if (rotGuess.confidence >= 0.50 && rotGuess.confidence < 0.72) autoRotationWarning = true;
+            } else if (rotGuess.ambiguous || (rotGuess.confidence >= 0.50 && rotGuess.confidence < 0.72)) autoRotationWarning = true;
           }
 
           const finalCanvas = document.createElement('canvas');
@@ -4980,7 +5012,7 @@
           page.isCropped = detectRes.cropped;
           page.rotation = manual?.rotation || page.rotation || 0;
           page.review = manual ? { level: 'ok', reasons: [] } : useAutoCrop ? assessCrop(detectRes, finalCanvas) : null;
-          if (autoRotationWarning) { page.review = page.review || { level: 'review', reasons: [] }; page.review.level = 'review'; page.review.reasons.push('Nghi ngờ ảnh ngược/nghiêng 90°, bấm Kéo 4 góc để kiểm tra'); }
+          if (autoRotationWarning) { page.review = page.review || { level: 'review', reasons: [] }; page.review.level = 'review'; page.review.reasons.push('🟡 Nghi ngờ ảnh ngược chiều, bấm Kéo 4 góc để kiểm tra'); }
           page.docType = finalDoc.docType;
           page.docLabel = finalDoc.docLabel;
           page.extractedCode = finalDoc.extractedCode;
