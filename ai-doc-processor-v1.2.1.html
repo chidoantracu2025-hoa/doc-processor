@@ -1300,12 +1300,30 @@
         savePendingDeletes();
       }
     }
+    function snapRotation90(value) {
+      const n = Number(value) || 0;
+      return ((Math.round(n / 90) * 90) % 360 + 360) % 360;
+    }
+    function normalizeDeviceCalibration(item) {
+      const safe = item && typeof item === 'object' ? item : {};
+      const offsets = Array.isArray(safe.offsets) ? safe.offsets.slice(0, 4) : [];
+      const rotationVotes = safe.rotationVotes && typeof safe.rotationVotes === 'object' ? { 0: Number(safe.rotationVotes[0]) || 0, 90: Number(safe.rotationVotes[90]) || 0, 180: Number(safe.rotationVotes[180]) || 0, 270: Number(safe.rotationVotes[270]) || 0 } : { 0: 0, 90: 0, 180: 0, 270: 0 };
+      if (!safe.rotationVotes) rotationVotes[snapRotation90(safe.rotation)] = Math.max(1, Number(safe.samples) || 1);
+      const rotation = Number(Object.keys(rotationVotes).sort((a, b) => rotationVotes[b] - rotationVotes[a])[0]);
+      return {
+        ...safe,
+        offsets: Array.from({ length: 4 }, (_, i) => ({ x: Math.max(-0.035, Math.min(0.035, Number(offsets[i]?.x) || 0)), y: Math.max(-0.035, Math.min(0.035, Number(offsets[i]?.y) || 0)) })),
+        rotationVotes,
+        rotation,
+        samples: Math.max(0, Number(safe.samples) || 0)
+      };
+    }
     const memoryStore = (() => {
       const fallback = { deviceCalibrations: {}, docRules: [], colorThresholds: {}, visualCases: [], ocrZoneTemplates: [] };
       try {
         const parsed = JSON.parse(localStorage.getItem(MEMORY_KEY)) || {};
         return {
-          deviceCalibrations: parsed.deviceCalibrations && typeof parsed.deviceCalibrations === 'object' ? parsed.deviceCalibrations : {},
+          deviceCalibrations: Object.fromEntries(Object.entries(parsed.deviceCalibrations && typeof parsed.deviceCalibrations === 'object' ? parsed.deviceCalibrations : {}).map(([key, value]) => [key, normalizeDeviceCalibration(value)])),
           docRules: Array.isArray(parsed.docRules) ? parsed.docRules : [],
           colorThresholds: parsed.colorThresholds && typeof parsed.colorThresholds === 'object' ? parsed.colorThresholds : {},
           visualCases: Array.isArray(parsed.visualCases) ? parsed.visualCases.map(item => ({ ...item, fails: Math.max(0, Number(item?.fails) || 0), learnedRotation: [0,90,180,270].includes(Number(item?.learnedRotation)) ? Number(item.learnedRotation) : 0, orientationFp: item?.orientationFp || null })) : [],
@@ -1635,7 +1653,9 @@
         if (rotationInvariantColorSim >= 0.80) sim = Math.max(sim, rotationInvariantColorSim);
         if (docTypeHint && item.docType && item.docType !== 'DOC' && item.docType === docTypeHint) sim += 0.03;
         sim = Math.min(1, sim);
-        const weightedSim = sim * getVisualCaseConfidence(item);
+        const failRate = Math.max(0, Number(item.fails) || 0) / Math.max(1, (Number(item.hits) || 1) + (Number(item.fails) || 0));
+        const failPenalty = failRate >= 0.15 ? Math.max(0.62, 1 - (failRate - 0.14) * 1.8) : 1;
+        const weightedSim = sim * getVisualCaseConfidence(item) * failPenalty;
         const rankScore = weightedSim + Math.min(0.03, (item.hits || 1) * 0.004);
         if (sim >= 0.72 && getVisualCaseConfidence(item) >= 0.35 && rankScore > bestScore) {
           bestScore = rankScore;
@@ -1647,6 +1667,11 @@
     function computeColorProfileSimilarity(fpA, item) {
       const fpB = item?.fingerprint;
       if (!fpA || !fpB) return 0;
+      const isRedCluster = fp => (Number(fp.redRatio) || 0) >= 0.22;
+      const isWhiteCluster = fp => (Number(fp.redRatio) || 0) < 0.08 && (Number(fp.whiteRatio) || 0) >= 0.25;
+      const clusterA = isRedCluster(fpA) ? 'red' : isWhiteCluster(fpA) ? 'white' : '';
+      const clusterB = isRedCluster(fpB) ? 'red' : isWhiteCluster(fpB) ? 'white' : '';
+      if (clusterA && clusterB && clusterA !== clusterB) return 0.18;
       const hsv = (a, b) => hsvPairSim(a, b);
       let score = hsv(fpA.borderHsv, fpB.borderHsv) * 0.24 + hsv(fpA.centerHsv, fpB.centerHsv) * 0.20;
       const err = Math.abs((fpA.redRatio || 0) - (fpB.redRatio || 0)) * 1.5 + Math.abs((fpA.blueRatio || 0) - (fpB.blueRatio || 0)) * 1.5 + Math.abs((fpA.whiteRatio || 0) - (fpB.whiteRatio || 0)) + Math.abs((fpA.edgeDensity || 0) - (fpB.edgeDensity || 0));
@@ -2052,7 +2077,28 @@
       pattern = pattern.replace(/[\\/:*?"<>|]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
       return pattern ? `${pattern}.pdf` : '';
     }
+    function ocrZoneRectIou(a, b) {
+      const ax1=a.x, ay1=a.y, ax2=a.x+a.w, ay2=a.y+a.h, bx1=b.x, by1=b.y, bx2=b.x+b.w, by2=b.y+b.h;
+      const iw=Math.max(0,Math.min(ax2,bx2)-Math.max(ax1,bx1)), ih=Math.max(0,Math.min(ay2,by2)-Math.max(ay1,by1));
+      return iw*ih / Math.max(1e-8,a.w*a.h+b.w*b.h-iw*ih);
+    }
+    function dedupeOcrZoneTemplates() {
+      const items=memoryStore.ocrZoneTemplates||[]; let changed=false;
+      for(let i=0;i<items.length;i++) for(let j=items.length-1;j>i;j--) {
+        const a=items[i],b=items[j];
+        if(a.pageOrder!==b.pageOrder||String(a.namePattern||'')!==String(b.namePattern||'')||!Array.isArray(a.zones)||!Array.isArray(b.zones)||a.zones.length!==b.zones.length) continue;
+        const redA=Number(a.fingerprint?.redRatio)||0,redB=Number(b.fingerprint?.redRatio)||0;
+        if(Math.abs(redA-redB)>=0.08||!a.zones.every((z,k)=>z?.rect&&b.zones[k]?.rect&&ocrZoneRectIou(z.rect,b.zones[k].rect)>0.85)) continue;
+        const keep=(Number(b.hits)||1)>(Number(a.hits)||1)?b:a,drop=keep===a?b:a;
+        keep.hits=(Number(a.hits)||1)+(Number(b.hits)||1);keep.updatedAt=new Date().toISOString();
+        const keepIndex=items.indexOf(keep),dropIndex=items.indexOf(drop);items[keepIndex]=keep;items.splice(dropIndex,1);enqueueSheetDelete('ocrZone',drop.id);changed=true;
+        if(dropIndex<i)i--;
+      }
+      if(changed){memoryStore.ocrZoneTemplates=items;saveMemory();}
+      return changed;
+    }
     function findBestOcrZoneTemplate(sourceElement, docTypeHint = '', pageOrder = 0) {
+      dedupeOcrZoneTemplates();
       if (!sourceElement || localStorage.getItem('aiDocAgent:v110:applyLearned') === '0') return null;
       const templates = memoryStore.ocrZoneTemplates || [];
       if (!templates.length) return null;
@@ -2254,16 +2300,19 @@
     function readCropStyle(){return localStorage.getItem('aiDocAgent:v110:cropStyle')||'dewarp_tight';}
     function recordCalibration(page, baseline, points, rotation) {
       const device=getDeviceCode(page.filename); if(!device || !baseline || baseline.length!==4) return;
-      const old=memoryStore.deviceCalibrations[device] || {offsets:[{x:0,y:0},{x:0,y:0},{x:0,y:0},{x:0,y:0}],rotation:0,samples:0};
+      const old=normalizeDeviceCalibration(memoryStore.deviceCalibrations[device] || {offsets:[{x:0,y:0},{x:0,y:0},{x:0,y:0},{x:0,y:0}],rotation:0,samples:0});
       const rawPoints=points.map((p,i)=>({x:p.x-(baseline[i]?.x||0),y:p.y-(baseline[i]?.y||0)}));
-      old.offsets=rawPoints.map((p,i)=>({x:old.offsets[i].x*.8+p.x*.2,y:old.offsets[i].y*.8+p.y*.2}));
-      old.rotation=old.samples ? old.rotation*.8+rotation*.2 : rotation; old.samples++; old.updatedAt=new Date().toISOString();
+      old.offsets=rawPoints.map((p,i)=>({x:Math.max(-0.035,Math.min(0.035,old.offsets[i].x*.8+p.x*.2)),y:Math.max(-0.035,Math.min(0.035,old.offsets[i].y*.8+p.y*.2))}));
+      old.rotationVotes[snapRotation90(rotation)] = (old.rotationVotes[snapRotation90(rotation)] || 0) + 1;
+      old.rotation=Number(Object.keys(old.rotationVotes).sort((a,b)=>old.rotationVotes[b]-old.rotationVotes[a])[0]);
+      old.samples++; old.updatedAt=new Date().toISOString();
       memoryStore.deviceCalibrations[device]=old; saveMemory();
     }
     function applyCalibration(quad, filename) {
       if(localStorage.getItem('aiDocAgent:v110:applyLearned')==='0') return quad;
       const item=memoryStore.deviceCalibrations[getDeviceCode(filename)];
-      return item && item.samples >= 3 ? quad.map((p,i)=>({x:Math.max(0,Math.min(1,p.x+item.offsets[i].x)),y:Math.max(0,Math.min(1,p.y+item.offsets[i].y))})) : quad;
+      const cal = item ? normalizeDeviceCalibration(item) : null;
+      return cal && cal.samples >= 3 ? quad.map((p,i)=>({x:Math.max(0,Math.min(1,p.x+cal.offsets[i].x)),y:Math.max(0,Math.min(1,p.y+cal.offsets[i].y))})) : quad;
     }
     function learnDocumentRule(setItem, filename) {
       const page=setItem.pages[0]; if(!page)return;
@@ -2436,7 +2485,7 @@
             savePendingDeletes();
           }
 
-          remoteDevices.forEach(row=>{const key=row[0];if(!key)return;const old=memoryStore.deviceCalibrations[key];if(!old||String(row[7]||'')>String(old.updatedAt||'')){memoryStore.deviceCalibrations[key]={offsets:row.slice(1,5).map(s=>{const [x,y]=String(s||'0,0').split(',').map(Number);return{x:x||0,y:y||0};}),rotation:Number(row[5])||0,samples:Number(row[6])||1,updatedAt:row[7]||''};}});
+          remoteDevices.forEach(row=>{const key=row[0];if(!key)return;const old=memoryStore.deviceCalibrations[key];if(!old||String(row[7]||'')>String(old.updatedAt||'')){memoryStore.deviceCalibrations[key]=normalizeDeviceCalibration({offsets:row.slice(1,5).map(s=>{const [x,y]=String(s||'0,0').split(',').map(Number);return{x:x||0,y:y||0};}),rotation:snapRotation90(row[5]),samples:Number(row[6])||1,updatedAt:row[7]||''});}});
           if(!Array.isArray(memoryStore.visualCases)) memoryStore.visualCases=[];
           remoteVisuals.forEach(row=>{
             if(!row[0]||!row[7]||delVisualSet.has(row[0])) return;
@@ -2444,18 +2493,20 @@
               const parsed=JSON.parse(row[7]);
               if(!parsed||!parsed.fingerprint) return;
               const idx=memoryStore.visualCases.findIndex(v=>v.id===row[0]);
-              if(idx<0) memoryStore.visualCases.push({ ...parsed, fails: Math.max(0, Number(parsed.fails) || 0) });
+              if(idx<0) memoryStore.visualCases.push({ ...parsed, fails: Math.max(0, Number(parsed.fails) || 0), learnedRotation: [0,90,180,270].includes(Number(parsed.learnedRotation)) ? Number(parsed.learnedRotation) : 0, orientationFp: parsed.orientationFp || null });
               else {
                 const local = memoryStore.visualCases[idx];
                 const newest = String(parsed.updatedAt||row[6]||'') > String(local.updatedAt||'') ? parsed : local;
                 memoryStore.visualCases[idx] = { ...newest,
                   hits: Math.max(0, Number(local.hits) || 0, Number(parsed.hits) || 0),
-                  fails: Math.max(0, Number(local.fails) || 0, Number(parsed.fails) || 0)
+                  fails: Math.max(0, Number(local.fails) || 0, Number(parsed.fails) || 0),
+                  learnedRotation: [0,90,180,270].includes(Number(newest.learnedRotation)) ? Number(newest.learnedRotation) : 0,
+                  orientationFp: newest.orientationFp || null
                 };
               }
             } catch(_){}
           });
-          memoryStore.visualCases=pruneMemoryItems(memoryStore.visualCases.map(vc=>({...vc,fails:Math.max(0,Number(vc.fails)||0)})),60);
+          memoryStore.visualCases=pruneMemoryItems(memoryStore.visualCases.map(vc=>({...vc,fails:Math.max(0,Number(vc.fails)||0),learnedRotation:[0,90,180,270].includes(Number(vc.learnedRotation))?Number(vc.learnedRotation):0,orientationFp:vc.orientationFp||null})),60);
           if(!Array.isArray(memoryStore.ocrZoneTemplates)) memoryStore.ocrZoneTemplates=[];
           remoteOcrZones.forEach(row=>{
             if(!row[0]||!row[7]||delOcrZoneSet.has(row[0])) return;
@@ -2463,10 +2514,11 @@
               const parsed=JSON.parse(row[7]);
               if(!parsed||!parsed.fingerprint||!Array.isArray(parsed.zones)) return;
               const idx=memoryStore.ocrZoneTemplates.findIndex(t=>t.id===row[0]);
-              if(idx<0) memoryStore.ocrZoneTemplates.push(parsed);
+              if(idx<0) memoryStore.ocrZoneTemplates.push({ ...parsed, layoutFp: parsed.layoutFp || parsed.fingerprint || null });
               else if(String(parsed.updatedAt||row[6]||'')>String(memoryStore.ocrZoneTemplates[idx].updatedAt||'')) memoryStore.ocrZoneTemplates[idx]=parsed;
             } catch(_){}
           });
+          dedupeOcrZoneTemplates();
           memoryStore.ocrZoneTemplates=pruneMemoryItems(memoryStore.ocrZoneTemplates,40);
 
           const batchUpdateData = [];
@@ -4001,7 +4053,7 @@
       const aspect=Math.max(width,height)/Math.max(1,Math.min(width,height));
       const type=String(options.documentType||'').toLowerCase();
       const vc = options.learnedVisualCase || null;
-      const baseExpected=type==='cccd'?1.586:(options.preferSpread?1.95:1.65);
+      const baseExpected=type==='cccd'?1.586:(options.preferSpread?1.95:1.40);
       const expected = vc && vc.quadAspect ? (baseExpected * 0.4 + vc.quadAspect * 0.6) : baseExpected;
       let aspectFit=Math.exp(-Math.abs(Math.log(aspect/expected))*0.72);
       if(type==='gcn' && isGcnMode() && !vc) aspectFit=Math.max(...[1.414,1.5].map(e=>Math.exp(-Math.abs(Math.log(aspect/e))*0.72)));
@@ -4010,6 +4062,7 @@
       const centerFit=1-Math.min(1,Math.hypot(cx-0.5,cy-0.5)*0.65);
       const margin=Math.min(...q.map(p=>Math.min(p.x,p.y,srcCanvas.width-p.x,srcCanvas.height-p.y)))/Math.min(srcCanvas.width,srcCanvas.height);
       let score=area*0.36+aspectFit*0.21+oppositeFit*0.19+centerFit*0.10+Math.min(0.08,Math.max(0,margin)*2);
+      if (!options.preferSpread) score += Math.exp(-Math.abs(aspect - 1.40) / 0.12) * 0.045;
       const candMethod = normalizeMethodName(candidate.method);
       if(candMethod==='opencv')score+=0.025;
       if(candMethod==='paper')score+=0.055+Math.min(0.06,(candidate.paperConfidence||0)*0.06);
@@ -4771,6 +4824,7 @@
         const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
         const zoneHitIds = new Set();
         const setContextMap = new Map();
+        let brainUpgraded = false;
 
         for (let i = 0; i < appState.pages.length; i++) {
           const page = appState.pages[i];
@@ -4853,6 +4907,14 @@
           }
           finalCtx.drawImage(resultCanvas, 0, 0);
           finalCtx.filter = 'none';
+          if (matchedVisual) {
+            const storedCase = (memoryStore.visualCases || []).find(item => item.id === matchedVisual.id);
+            if (storedCase && !storedCase.orientationFp?.layoutFp?.lumaGrid8x8) {
+              storedCase.orientationFp = { horizontalEdgeRatio: computeHorizontalEdgeRatio(finalCanvas), topBottomLumaDiff: computeTopBottomLumaDiff(finalCanvas), layoutFp: extractOcrLayoutFingerprint(finalCanvas) };
+              storedCase.learnedRotation = [0, 90, 180, 270].includes(Number(page.rotation)) ? Number(page.rotation) : 0;
+              brainUpgraded = true;
+            }
+          }
 
           let visualInfo = { docType: 'DOC', docLabel: 'Hồ sơ / Đơn từ', confidence: 'Mặc định' };
           if (useVision) {
@@ -4876,6 +4938,10 @@
           let zoneNote = '';
           const pageOrder = getPageOrderInSet(page);
           const matchedZoneTpl = findBestOcrZoneTemplate(finalCanvas, finalDoc.docType, pageOrder);
+          if (matchedZoneTpl) {
+            const storedTpl = (memoryStore.ocrZoneTemplates || []).find(item => item.id === matchedZoneTpl.id);
+            if (storedTpl && !storedTpl.layoutFp?.lumaGrid8x8) { storedTpl.layoutFp = extractOcrLayoutFingerprint(finalCanvas); brainUpgraded = true; }
+          }
           if (matchedZoneTpl && window.Tesseract) {
             try {
               progDetail.textContent = `🎯 Đọc vùng OCR "${matchedZoneTpl.name || matchedZoneTpl.docType}" (${i + 1}/${appState.pages.length})...`;
@@ -4944,6 +5010,7 @@
           }
           saveMemory();
         }
+        if (brainUpgraded) saveMemory();
 
         const flagged = appState.pages.filter(needsReview).length;
         showToast(`Đã xử lý ${appState.pages.length} trang. ${flagged ? flagged + ' trang cần xem lại.' : 'Không trang nào bị đánh dấu.'}`);
@@ -6183,14 +6250,3 @@
   </script>
 </body>
 </html>
-
-
-
-
-
-
-
-
-
-
-
