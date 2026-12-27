@@ -1,0 +1,24 @@
+V1.2.2 - HỌC TỪ ẢNH MẪU
+
+CẬP NHẬT: chép ai-doc-processor-v1.2.2.html vào thư mục app đang dùng (cạnh assets và vendor),
+mở bằng đúng địa chỉ cũ, chỉ đổi tên file. Bộ nhớ cũ vẫn còn.
+(chay-app.bat trong gói đã trỏ tới bản 1.2.2. Nếu trước đây dùng cổng khác, sửa lại số cổng.)
+Sao lưu Brain ra file trước khi cập nhật.
+
+TẠO MẪU (mỗi loại giấy, mỗi mặt một mẫu)
+Cách 1: cắt một trang trong app cho đúng 4 góc và đúng chiều, rồi bấm "⭐ Làm mẫu".
+Cách 2: Thiết lập > "⭐ Nạp ảnh mẫu (đã cắt thẳng)". Ảnh phải sát mép giấy, đúng chiều, không còn nền.
+Tên file là tên mẫu: không đặt tên người.
+
+DÙNG
+Bấm "Chạy AI Agent". Trang khớp mẫu ghi "⭐ Khớp mẫu ...". Trang không khớp dùng bộ dò như cũ.
+Trang đã sửa tay hoặc đã duyệt trước đó được giữ nguyên, không so mẫu lại.
+Loại giấy chưa có mẫu vẫn có thể khớp nhầm sang mẫu có bố cục giống: xem tên mẫu ghi trên trang.
+
+BẢO MẬT
+Mẫu chỉ lưu trong trình duyệt máy này và trong file sao lưu Brain, KHÔNG đồng bộ lên Google Sheet.
+Mẫu chứa đặc điểm tính từ ảnh (gồm cả chữ trên đó): ưu tiên phôi trắng, hoặc che thông tin riêng.
+Giữ file sao lưu Brain cẩn thận như giữ ảnh sổ.
+
+THAY ĐỔI KHÁC
+Tắt việc tự cộng độ lệch lên 4 góc (hiệu chỉnh theo mã máy, dịch khung theo vị trí đã học).
